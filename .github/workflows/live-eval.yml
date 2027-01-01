@@ -1,0 +1,159 @@
+name: Live Eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to evaluate (blank = default)
+        required: false
+        type: string
+        default: ""
+      pr_number:
+        description: Optional PR number to evaluate
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  run-live-eval:
+    name: Run Live Eval
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Resolve target ref and SHA
+        id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          INPUT_REF: ${{ inputs.ref }}
+          DEFAULT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_PR" ]; then
+            target_sha=$(curl -fsSL               -H "Authorization: Bearer $GH_TOKEN"               -H "Accept: application/vnd.github+json"               "https://api.github.com/repos/${REPO}/pulls/${INPUT_PR}" | jq -r '.head.sha')
+            target_ref="$target_sha"
+          elif [ -n "$INPUT_REF" ]; then
+            target_ref="$INPUT_REF"
+            target_sha=$(curl -fsSL               -H "Authorization: Bearer $GH_TOKEN"               -H "Accept: application/vnd.github+json"               "https://api.github.com/repos/${REPO}/commits/${INPUT_REF}" | jq -r '.sha')
+          else
+            target_ref="$DEFAULT_SHA"
+            target_sha="$DEFAULT_SHA"
+          fi
+          echo "ref=$target_ref" >> "$GITHUB_OUTPUT"
+          echo "sha=$target_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.ref }}
+
+      - name: Read live eval config
+        id: cfg
+        run: |
+          set -euo pipefail
+          cfg=$(yq -o=json ".lemmstack/ci.yml")
+          cmd=$(echo "$cfg" | jq -r '.live_eval.command // ""')
+          req_secret=$(echo "$cfg" | jq -r '.live_eval.required_secret // "XAI_API_KEY"')
+          node_version=$(echo "$cfg" | jq -r '.runtime.node_version // "22"')
+          if [ -z "$cmd" ]; then
+            echo "::error::No live_eval.command configured in .lemmstack/ci.yml."
+            exit 1
+          fi
+          {
+            echo "required_secret=$req_secret"
+            echo "node_version=$node_version"
+            echo "command<<EOF_CMD"
+            echo "$cmd"
+            echo "EOF_CMD"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: ${{ steps.cfg.outputs.node_version }}
+
+      - name: Execute live eval and capture evidence
+        id: eval
+        env:
+          EVAL_CMD: ${{ steps.cfg.outputs.command }}
+          REQUIRED_SECRET: ${{ steps.cfg.outputs.required_secret }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p live-eval-evidence
+          printf '%s\n' "$EVAL_CMD" > live-eval-evidence/command.txt
+
+          if [ -n "$REQUIRED_SECRET" ]; then
+            val="${!REQUIRED_SECRET:-}"
+            if [ -z "$val" ]; then
+              echo "::error::Required secret '$REQUIRED_SECRET' is missing. Add it in Repository Settings -> Secrets and variables -> Actions."
+              printf 'Missing required secret: %s\n' "$REQUIRED_SECRET" > live-eval-evidence/output.log
+              exit 1
+            fi
+          fi
+
+          set +e
+          bash -eo pipefail -c "$EVAL_CMD" 2>&1 | tee live-eval-evidence/output.log
+          rc=${PIPESTATUS[0]}
+          set -e
+
+          status_word="PASS"
+          if [ "$rc" -ne 0 ]; then
+            status_word="FAIL"
+          fi
+
+          {
+            echo "# Live Eval Evidence Summary"
+            echo ""
+            echo "- Repository: ${GITHUB_REPOSITORY}"
+            echo "- Commit: `${TARGET_SHA}`"
+            echo "- Status: **${status_word}** (exit code ${rc})"
+            echo "- Run: ${RUN_URL}"
+            echo "- Timestamp (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- Command: `${EVAL_CMD}`"
+          } > live-eval-evidence/summary.md
+
+          (cd live-eval-evidence && sha256sum command.txt output.log summary.md > SHA256SUMS)
+          exit "$rc"
+
+      - name: Upload live eval evidence artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: live-eval-evidence-${{ steps.target.outputs.sha }}
+          path: live-eval-evidence/
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Set commit status lemmstack/live-eval
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+          EVAL_OUTCOME: ${{ steps.eval.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVAL_OUTCOME" = "success" ]; then
+            state="success"
+            desc="Live eval passed (run #${RUN_NUMBER})"
+          else
+            state="failure"
+            desc="Live eval failed (run #${RUN_NUMBER})"
+          fi
+          payload=$(jq -n             --arg state "$state"             --arg target_url "$RUN_URL"             --arg description "$desc"             --arg context "lemmstack/live-eval"             '{state: $state, target_url: $target_url, description: $description, context: $context}')
+          curl -fsSL -X POST             -H "Authorization: Bearer $GH_TOKEN"             -H "Accept: application/vnd.github+json"             -d "$payload"             "https://api.github.com/repos/${REPO}/statuses/${TARGET_SHA}" > /dev/null

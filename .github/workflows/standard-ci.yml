@@ -1,0 +1,249 @@
+name: Standard CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  config:
+    name: Load CI Config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      stack: ${{ steps.parse.outputs.stack }}
+      lint_cmd: ${{ steps.parse.outputs.lint_cmd }}
+      format_cmd: ${{ steps.parse.outputs.format_cmd }}
+      typecheck_cmd: ${{ steps.parse.outputs.typecheck_cmd }}
+      test_cmd: ${{ steps.parse.outputs.test_cmd }}
+      node_version: ${{ steps.parse.outputs.node_version }}
+      has_shell_scripts: ${{ steps.parse.outputs.has_shell_scripts }}
+      has_lockfiles: ${{ steps.parse.outputs.has_lockfiles }}
+      live_eval_enabled: ${{ steps.parse.outputs.live_eval_enabled }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Parse .lemmstack/ci.yml
+        id: parse
+        run: |
+          set -euo pipefail
+          cfg=$(yq -o=json ".lemmstack/ci.yml")
+          has_shell="false"
+          if find . -maxdepth 4 -type f -name "*.sh" -not -path "./.git/*" -not -path "*/node_modules/*" | grep -q .; then
+            has_shell="true"
+          fi
+          has_lockfiles="false"
+          if find . -maxdepth 3 -type f \( -name "package-lock.json" -o -name "pnpm-lock.yaml" -o -name "yarn.lock" -o -name "uv.lock" \) -not -path "./.git/*" | grep -q .; then
+            has_lockfiles="true"
+          fi
+          {
+            echo "stack=$(echo "$cfg" | jq -r '.stack // "node"')"
+            echo "node_version=$(echo "$cfg" | jq -r '.runtime.node_version // "22"')"
+            echo "has_shell_scripts=$has_shell"
+            echo "has_lockfiles=$has_lockfiles"
+            echo "live_eval_enabled=$(echo "$cfg" | jq -r '(.live_eval.enabled // false) | tostring')"
+            echo "lint_cmd<<EOF_LINT"
+            echo "$cfg" | jq -r '.lint.command // ""'
+            echo "EOF_LINT"
+            echo "format_cmd<<EOF_FMT"
+            echo "$cfg" | jq -r '.format.command // ""'
+            echo "EOF_FMT"
+            echo "typecheck_cmd<<EOF_TC"
+            echo "$cfg" | jq -r '.typecheck.command // ""'
+            echo "EOF_TC"
+            echo "test_cmd<<EOF_TEST"
+            echo "$cfg" | jq -r '.test.command // ""'
+            echo "EOF_TEST"
+          } >> "$GITHUB_OUTPUT"
+
+  lint-and-format:
+    name: Lint and Format
+    needs: config
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: ${{ needs.config.outputs.node_version }}
+
+      - name: Run lint command
+        if: needs.config.outputs.lint_cmd != ''
+        env:
+          LINT_CMD: ${{ needs.config.outputs.lint_cmd }}
+        run: bash -eo pipefail -c "$LINT_CMD"
+
+      - name: Run shellcheck on shell scripts
+        if: needs.config.outputs.has_shell_scripts == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(find . -maxdepth 4 -type f -name "*.sh" -not -path "./.git/*" -not -path "*/node_modules/*")
+          if [ "${#scripts[@]}" -gt 0 ]; then
+            shellcheck "${scripts[@]}"
+          fi
+
+  test:
+    name: Tests
+    needs: config
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: ${{ needs.config.outputs.node_version }}
+
+      - name: Run test command
+        env:
+          TEST_CMD: ${{ needs.config.outputs.test_cmd }}
+        run: bash -eo pipefail -c "$TEST_CMD"
+
+  secret-scan:
+    name: Secret Scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks v8.30.1
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+
+      - name: Run gitleaks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            gitleaks git --log-opts="${BASE_SHA}..${HEAD_SHA}" --redact --verbose
+          else
+            gitleaks dir . --redact --verbose
+          fi
+
+  dependency-audit:
+    name: Dependency Audit (osv-scanner)
+    needs: config
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        if: needs.config.outputs.has_lockfiles == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install and run osv-scanner v2.8.1
+        if: needs.config.outputs.has_lockfiles == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64" -o /tmp/osv-scanner
+          sudo install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
+          osv-scanner scan source -r .
+
+      - name: No lockfiles notice
+        if: needs.config.outputs.has_lockfiles != 'true'
+        run: echo "No third-party lockfiles in career-profiler; osv-scanner skipped."
+
+  code-quality-sast:
+    name: Code Quality & SAST (Semgrep CE)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - name: Run Semgrep CE
+        run: |
+          set -euo pipefail
+          uvx --from semgrep==1.190.0 semgrep scan --config p/default --metrics=off --error .
+
+  codeql:
+    name: CodeQL SAST
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf  # codeql-bundle-v2.27.7
+        with:
+          languages: javascript-typescript
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@85fbd84f16fa50e45d9220231f4d97196476e3bf  # codeql-bundle-v2.27.7
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf  # codeql-bundle-v2.27.7
+
+  live-eval-proof:
+    name: live-eval-proof
+    needs: config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - name: Verify live-eval proof status
+        env:
+          LIVE_EVAL_ENABLED: ${{ needs.config.outputs.live_eval_enabled }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$LIVE_EVAL_ENABLED" != "true" ]; then
+            echo "Live evals are disabled in .lemmstack/ci.yml (live_eval.enabled: false). Proof gate passed."
+            exit 0
+          fi
+
+          statuses=$(curl -fsSL             -H "Authorization: Bearer $GH_TOKEN"             -H "Accept: application/vnd.github+json"             "https://api.github.com/repos/${REPO}/commits/${TARGET_SHA}/statuses?per_page=100")
+
+          latest_state=$(echo "$statuses" | jq -r '[.[] | select(.context == "lemmstack/live-eval")][0].state // "missing"')
+          if [ "$latest_state" = "success" ]; then
+            echo "Verified passing live-eval proof on $TARGET_SHA."
+            exit 0
+          fi
+
+          echo "::error::Missing passing live-eval proof (context 'lemmstack/live-eval', current state: '$latest_state') for commit $TARGET_SHA. Run the manual 'Live Eval' workflow against this PR or branch, then re-run CI."
+          exit 1
