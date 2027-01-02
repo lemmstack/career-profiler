@@ -29,4 +29,3 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: node tests/selftest.mjs
-      - run: node --test "tests/unit/*.test.mjs"

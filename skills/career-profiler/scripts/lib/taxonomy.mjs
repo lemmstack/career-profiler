@@ -27,7 +27,9 @@ export function termRegex(term) {
   const trail = /[a-z0-9]$/i.test(raw) ? '(?![a-z0-9])' : '(?![a-z0-9#+])';
   const flags = raw.length <= 3 || CASE_SENSITIVE.has(raw) ? 'g' : 'gi';
   // Spaces and hyphens are interchangeable; a dot between letters is optional (Node.js, nodejs, node js).
-  const body = t.replace(/\\ /g, '[\\s-]+').replace(/ /g, '[\\s-]+').replace(/(?<=[a-z0-9])\\\.(?=[a-z])/gi, '[.\\s]?');
+  const body = t.replace(/\\ /g, '[\\s-]+').replace(/ +/g, (spaces) => `[\\s-]{${spaces.length},}`).replace(/(?<=[a-z0-9])\\\.(?=[a-z])/gi, '[.\\s]?');
+  // Term metacharacters are escaped; only fixed boundary and separator syntax is added.
+  // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
   return new RegExp(`${lead}${body}${trail}`, flags);
 }
 

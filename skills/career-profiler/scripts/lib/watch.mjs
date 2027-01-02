@@ -92,7 +92,11 @@ export function parseListings(sub, body) {
 /** RSS 2.0 and Atom items. */
 export function parseFeed(xml) {
   const items = [];
+  // Tag names are hard-coded by the call sites, not read from the feed.
+  // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
   const tag = (block, name) => { const m = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${name}>`, 'i').exec(block); return m ? m[1].replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, '$1').trim() : ''; };
+  // Tag and attribute names are hard-coded by the call sites.
+  // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
   const attr = (block, name, a) => { const m = new RegExp(`<${name}\\b[^>]*\\b${a}="([^"]+)"`, 'i').exec(block); return m ? m[1] : ''; };
   for (const m of String(xml).matchAll(/<(item|entry)\b[\s\S]*?<\/\1>/gi)) {
     const b = m[0];

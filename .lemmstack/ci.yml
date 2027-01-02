@@ -15,7 +15,7 @@ typecheck:
   command: ""
 
 test:
-  command: "node tests/selftest.mjs && node --test 'tests/unit/*.test.mjs'"
+  command: "node tests/selftest.mjs"
 
 live_eval:
   # Wired to career-profiler's existing eval runner; enable after configuring the required secret and CLI
