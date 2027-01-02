@@ -1,0 +1,154 @@
+name: Live Eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact reviewed commit SHA (40 lowercase hexadecimal characters)
+        required: true
+        type: string
+      pr_number:
+        description: Same-repository PR number (optional; its current head must match SHA)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-eval-${{ inputs.sha }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+    steps:
+      - name: Verify exact reviewed target from the default-branch workflow
+        id: target
+        env:
+          TARGET: ${{ inputs.sha }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]] || { echo "::error::Dispatch the trusted default-branch workflow."; exit 1; }
+          [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::An exact immutable SHA is required."; exit 1; }
+          if [[ -n "$INPUT_PR" ]]; then
+            [[ "$INPUT_PR" =~ ^[1-9][0-9]*$ ]] || exit 1
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$INPUT_PR")
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$TARGET" '.head.repo.full_name == $repo and .head.sha == $sha and .state == "open"' <<<"$pr" >/dev/null || { echo "::error::Only a reviewed current head in this repository is eligible."; exit 1; }
+          else
+            actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$DEFAULT_BRANCH" --jq .sha)
+            [[ "$actual" == "$TARGET" ]] || { echo "::error::Non-PR targets must be the current default branch SHA."; exit 1; }
+          fi
+          echo "sha=$TARGET" >> "$GITHUB_OUTPUT"
+
+  evaluate:
+    name: Run approved live evaluation
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: live-eval
+    permissions:
+      contents: read
+    steps:
+      - name: Confirm protected environment configuration
+        env:
+          READY: ${{ vars.LEMMSTACK_LIVE_EVAL_READY }}
+          CLI_VERSION: ${{ vars.CLAUDE_CODE_VERSION }}
+        run: |
+          set -euo pipefail
+          [[ "$READY" == "true" ]] || { echo "::error::Set up protected live-eval environment, required reviewers and environment-only credentials first."; exit 1; }
+          [[ "$CLI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Configure an exact reviewed CLAUDE_CODE_VERSION."; exit 1; }
+
+      - name: Checkout exact approved SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify SHA and enabled config
+        env:
+          TARGET_SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$TARGET_SHA" ]] || exit 1
+          yq -e '.live_eval.enabled == true and .live_eval.required_secret == "ANTHROPIC_API_KEY" and .live_eval.command == "node tests/run-evals.mjs"' .lemmstack/ci.yml >/dev/null || { echo "::error::Live evaluation disabled or unapproved command/provider."; exit 1; }
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install pinned Claude CLI without provider credentials
+        env:
+          CLI_VERSION: ${{ vars.CLAUDE_CODE_VERSION }}
+        run: |
+          set -euo pipefail
+          npm install -g "@anthropic-ai/claude-code@$CLI_VERSION"
+          claude --version
+          claude plugin eval --help >/dev/null
+
+      - name: Execute live eval and capture evidence
+        id: eval
+        env:
+          TARGET_SHA: ${{ needs.validate.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ANTHROPIC_API_KEY: ${{ secrets.LIVE_EVAL_ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p live-eval-evidence
+          if [[ -z "$ANTHROPIC_API_KEY" ]]; then
+            echo "::error::Protected environment secret LIVE_EVAL_ANTHROPIC_API_KEY is missing."
+            exit 1
+          fi
+          printf '%s\n' 'node tests/run-evals.mjs' > live-eval-evidence/command.txt
+          set +e
+          node tests/run-evals.mjs >live-eval-evidence/output.log 2>&1
+          rc=$?
+          set -e
+          # Do not upload or print raw model output; it may contain private data.
+          rm -f live-eval-evidence/output.log
+          status_word=PASS
+          [[ "$rc" == 0 ]] || status_word=FAIL
+          printf '# Live Eval Evidence Summary\n\n- Commit: %s\n- Status: %s (exit code %s)\n- Run: %s\n' "$TARGET_SHA" "$status_word" "$rc" "$RUN_URL" > live-eval-evidence/summary.md
+          (cd live-eval-evidence && sha256sum command.txt summary.md > SHA256SUMS)
+          exit "$rc"
+
+      - name: Upload summary artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-eval-evidence-${{ needs.validate.outputs.sha }}
+          path: |
+            live-eval-evidence/command.txt
+            live-eval-evidence/summary.md
+            live-eval-evidence/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    name: Publish result without running target code
+    needs: [validate, evaluate]
+    if: always() && needs.validate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Publish exact SHA result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.validate.outputs.sha }}
+          RESULT: ${{ needs.evaluate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          state=failure
+          [[ "$RESULT" != "success" ]] || state=success
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$TARGET_SHA" \
+            -f state="$state" -f target_url="$RUN_URL" \
+            -f description="Approved live eval: $RESULT" -f context=lemmstack/live-eval > /dev/null

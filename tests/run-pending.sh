@@ -8,7 +8,7 @@
 #
 # An item that fails twice in one invocation is set aside (listed in STATUS.md) for a person to triage.
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 AGENT=${1:-claude-opus-5-5}
 JUDGE=${2:-claude-sonnet-5-5}
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
@@ -46,6 +46,8 @@ wait_for_reset() { # $1 = log file holding the refusal
 # Refused when the run's log or the ledger rows it just wrote carry a usage-limit or credits refusal.
 refused() {
   grep -q -E "hit your .{0,20}limit|out of usage credits|model_requires_usage_credits" "$1" && return 0
+  # JavaScript template literals are intentional; the shell must not interpolate them.
+  # shellcheck disable=SC2016
   node -e '
     const fs = require("fs"); const since = process.argv[1];
     const rows = fs.readFileSync("evals/ledger/ledger.jsonl", "utf8").trim().split("\n").slice(-40).map((l) => JSON.parse(l)).filter((r) => r.at >= since && r.runner !== "triage");

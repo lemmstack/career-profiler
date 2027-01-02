@@ -1,0 +1,24 @@
+stack: node
+
+runtime:
+  node_version: "22"
+
+lint:
+  command: "for f in $(find skills tests -name '*.mjs'); do node --check \"$f\"; done"
+  non_blocking: false
+
+format:
+  command: ""
+  non_blocking: false
+
+typecheck:
+  command: ""
+
+test:
+  command: "node tests/selftest.mjs"
+
+live_eval:
+  # Wired to career-profiler's existing eval runner; enable after configuring the required secret and CLI
+  enabled: false
+  command: "node tests/run-evals.mjs"
+  required_secret: ANTHROPIC_API_KEY
